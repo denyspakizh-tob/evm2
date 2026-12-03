@@ -24,6 +24,9 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+
 const BENCH_CALLER: Address = Address::repeat_byte(0x11);
 const BENCH_TARGET: Address = Address::repeat_byte(0xcc);
 
@@ -170,10 +173,17 @@ impl RunArgs {
         };
 
         let name = bench_entry.name.as_ref();
-        let default_aot_dir = || std::env::temp_dir().join("evm2-cli").join(&bench_name);
         let mut aot_dir = None;
         let mut pending_jit = None;
         let entry_bytecode = bench_entry.entry_bytecode()?;
+        // The directory is named after the symbol and code it holds, so that no other benchmark can
+        // reuse it. The name is cut short to keep the component under the filename length limit.
+        let default_aot_dir = || -> eyre::Result<_> {
+            let hash = keccak256([name.as_bytes(), &[0], entry_bytecode.as_slice()].concat());
+            let short_name = name.chars().take(48).collect::<String>();
+            Ok(default_out_dir(&std::env::temp_dir())?
+                .join(format!("{short_name}-{}", hex::encode(&hash[..8]))))
+        };
 
         {
             let compile_spec_id = bench_entry.spec_id;
@@ -183,7 +193,7 @@ impl RunArgs {
             let out_dir = if self.out_dir.is_some() {
                 self.out_dir.clone()
             } else if self.dot.is_some() || self.display || self.parse_only {
-                Some(std::env::temp_dir().join("evm2-cli"))
+                Some(default_out_dir(&std::env::temp_dir())?)
             } else {
                 None
             };
@@ -219,10 +229,10 @@ impl RunArgs {
             let f_id = compiler.translate_inner(name, &parsed)?;
 
             if self.aot {
-                let out_dir = if let Some(out_dir) = compiler.out_dir() {
+                let out_dir = if let Some(out_dir) = &self.out_dir {
                     out_dir.join(&bench_name)
                 } else {
-                    let dir = default_aot_dir();
+                    let dir = default_aot_dir()?;
                     std::fs::create_dir_all(&dir)?;
                     dir
                 };
@@ -253,13 +263,17 @@ impl RunArgs {
             }
         }
 
-        let load_path = self.load.as_ref().map(|load| match load {
-            Some(path) => path.clone(),
-            None => {
-                let out_dir = aot_dir.unwrap_or_else(default_aot_dir);
-                shared_library_path(&out_dir, "a")
+        let load_path = match &self.load {
+            Some(Some(path)) => Some(path.clone()),
+            Some(None) => {
+                let out_dir = match aot_dir {
+                    Some(dir) => dir,
+                    None => default_aot_dir()?,
+                };
+                Some(shared_library_path(&out_dir, "a"))
             }
-        });
+            None => None,
+        };
         let (prepared, _compiler, _lib);
         if let Some(ref load_path) = load_path {
             let lib;
@@ -861,11 +875,56 @@ fn read_code_string(contents: &[u8], ext: Option<&str>) -> eyre::Result<Vec<u8>>
     }
 }
 
+/// Returns the `evm2-cli` directory in `temp_dir`, creating it if needed.
+///
+/// On Unix the directory is named `evm2-cli-<uid>`, so users of a shared temp directory do not
+/// block each other. A bare `--load` runs the library found here, so it must be a real directory
+/// owned by the current user and not writable by anyone else. An existing directory that others
+/// can still read is restricted to `0700`, which also covers the directories beneath it. The
+/// checks run on the opened directory, so a swapped path cannot change what they see; later uses
+/// rely on `temp_dir` being sticky or private, as `/tmp` is.
+fn default_out_dir(temp_dir: &Path) -> eyre::Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let dir = temp_dir.join(format!("evm2-cli-{uid}"));
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+        let handle = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&dir)
+            .map_err(|err| {
+                eyre::eyre!("cannot open {}, which must be a real directory: {err}", dir.display())
+            })?;
+        let metadata = handle.metadata()?;
+        eyre::ensure!(
+            metadata.uid() == uid && metadata.mode() & 0o022 == 0,
+            "{} must be owned by the current user and not writable by others; \
+             remove it or set `TMPDIR`",
+            dir.display(),
+        );
+        if metadata.mode() & 0o077 != 0 {
+            handle.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        let dir = temp_dir.join("evm2-cli");
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{SpecId, parse_spec_id, read_code_string};
+    use super::*;
     use crate::args::{Args, Command};
     use clap::Parser;
+
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn read_code_string_accepts_prefixed_hex() {
@@ -889,5 +948,43 @@ mod tests {
         assert_eq!(command.load, Some(None));
         assert_eq!(command.bench_name.as_deref(), Some("STOP"));
         assert_eq!(command.n_iters, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_out_dir_is_private_to_the_current_user() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = default_out_dir(temp_dir.path()).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        assert_eq!(dir, temp_dir.path().join(format!("evm2-cli-{uid}")));
+        assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(default_out_dir(temp_dir.path()).unwrap(), dir);
+
+        for mode in [0o777, 0o770, 0o707] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(default_out_dir(temp_dir.path()).is_err(), "{mode:o}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_out_dir_restricts_readable_directory() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().join(format!("evm2-cli-{}", unsafe { libc::geteuid() }));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(default_out_dir(temp_dir.path()).unwrap(), dir);
+        assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_out_dir_rejects_symlink() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let target = temp_dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = temp_dir.path().join(format!("evm2-cli-{}", unsafe { libc::geteuid() }));
+        symlink(&target, link).unwrap();
+        assert!(default_out_dir(temp_dir.path()).is_err());
     }
 }
