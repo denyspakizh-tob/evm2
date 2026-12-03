@@ -26,6 +26,8 @@ use std::{
 };
 
 #[cfg(unix)]
+use crate::output_dir::prepare_output_dir;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
 const BENCH_CALLER: Address = Address::repeat_byte(0x11);
@@ -888,14 +890,15 @@ fn read_code_string(contents: &[u8], ext: Option<&str>) -> eyre::Result<Vec<u8>>
 /// block each other. A bare `--load` runs the library found here, so it must be a real directory
 /// owned by the current user and not writable by anyone else. An existing directory that others
 /// can still read is restricted to `0700`, which also covers the directories beneath it. The
-/// checks run on the opened directory, so a swapped path cannot change what they see; later uses
-/// rely on `temp_dir` being sticky or private, as `/tmp` is.
+/// checks run on the opened directory, and validated ancestry prevents another user from
+/// replacing its pathname before later uses.
 fn default_out_dir(temp_dir: &Path) -> eyre::Result<PathBuf> {
     #[cfg(unix)]
     {
         // SAFETY: `geteuid` has no preconditions and cannot fail.
         let uid = unsafe { libc::geteuid() };
-        let dir = temp_dir.join(format!("evm2-cli-{uid}"));
+        let parent = prepare_output_dir(temp_dir)?;
+        let dir = parent.join(format!("evm2-cli-{uid}"));
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
         let handle = std::fs::File::options()
             .read(true)
@@ -914,6 +917,11 @@ fn default_out_dir(temp_dir: &Path) -> eyre::Result<PathBuf> {
         if metadata.mode() & 0o077 != 0 {
             handle.set_permissions(std::fs::Permissions::from_mode(0o700))?;
         }
+        eyre::ensure!(
+            prepare_output_dir(&dir)? == dir,
+            "default output directory changed during validation: {}",
+            dir.display()
+        );
         Ok(dir)
     }
     #[cfg(not(unix))]
@@ -993,5 +1001,20 @@ mod tests {
         let link = temp_dir.path().join(format!("evm2-cli-{}", unsafe { libc::geteuid() }));
         symlink(&target, link).unwrap();
         assert!(default_out_dir(temp_dir.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_out_dir_rejects_replaceable_temp_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let temp = root.path().join("shared");
+        std::fs::create_dir(&temp).unwrap();
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let dir = temp.join(format!("evm2-cli-{}", unsafe { libc::geteuid() }));
+        assert!(default_out_dir(&temp).is_err());
+        assert!(!dir.exists());
+
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        assert_eq!(default_out_dir(&temp).unwrap(), dir);
     }
 }

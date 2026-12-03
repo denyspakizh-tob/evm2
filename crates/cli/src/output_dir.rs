@@ -1,4 +1,4 @@
-//! Safety checks for explicit compiler output directories.
+//! Safety checks for compiler output directories.
 
 use evm2_jit_runtime::eyre;
 use std::path::{Path, PathBuf};
@@ -82,7 +82,7 @@ fn prepare_private_output_dir(path: &Path) -> eyre::Result<PathBuf> {
 }
 
 #[cfg(unix)]
-fn prepare_output_dir(path: &Path) -> eyre::Result<PathBuf> {
+pub(crate) fn prepare_output_dir(path: &Path) -> eyre::Result<PathBuf> {
     prepare_output_dir_with_depth(path, 0)
 }
 
