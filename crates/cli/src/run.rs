@@ -1,3 +1,4 @@
+use crate::output_dir::prepare_explicit_output;
 use alloy_consensus::{TxLegacy, transaction::Recovered};
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256, hex, keccak256, map::B256Map};
 use clap::ValueEnum;
@@ -173,6 +174,12 @@ impl RunArgs {
         };
 
         let name = bench_entry.name.as_ref();
+        let (explicit_out_dir, explicit_aot_dir) = if let Some(out_dir) = &self.out_dir {
+            let (root, aot_dir) = prepare_explicit_output(out_dir, name, &bench_name, self.aot)?;
+            (Some(root), aot_dir)
+        } else {
+            (None, None)
+        };
         let mut aot_dir = None;
         let mut pending_jit = None;
         let entry_bytecode = bench_entry.entry_bytecode()?;
@@ -190,8 +197,8 @@ impl RunArgs {
 
             let mut compiler = EvmCompiler::new_llvm(self.aot)?;
             compiler.set_opt_level(self.opt_level);
-            let out_dir = if self.out_dir.is_some() {
-                self.out_dir.clone()
+            let out_dir = if explicit_out_dir.is_some() {
+                explicit_out_dir
             } else if self.dot.is_some() || self.display || self.parse_only {
                 Some(default_out_dir(&std::env::temp_dir())?)
             } else {
@@ -229,8 +236,8 @@ impl RunArgs {
             let f_id = compiler.translate_inner(name, &parsed)?;
 
             if self.aot {
-                let out_dir = if let Some(out_dir) = &self.out_dir {
-                    out_dir.join(&bench_name)
+                let out_dir = if let Some(out_dir) = &explicit_aot_dir {
+                    out_dir.clone()
                 } else {
                     let dir = default_aot_dir()?;
                     std::fs::create_dir_all(&dir)?;
